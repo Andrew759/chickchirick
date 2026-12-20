@@ -1,0 +1,144 @@
+# CI/CD для chickchirick (Users API)
+# GitLab: http://192.168.0.102:8929
+stages: [build, test, deploy]
+
+variables:
+  GO_VERSION: "1.27.5"
+  GOPROXY: "https://proxy.golang.org,direct"
+  CGO_ENABLED: "0"
+  COMPOSE_PROJECT_NAME: chickchirick
+  DEPLOY_ROOT: /srv/chickchirick/chickchirick
+  DEV_FRONTEND_URL: "http://192.168.0.102:5173"
+
+default:
+  tags: [docker, chickchirick, prod]
+  interruptible: true
+
+build:
+  stage: build
+  image: golang:${GO_VERSION}-alpine
+  before_script:
+    - apk add --no-cache git
+  script:
+    - go mod download
+    - mkdir -p bin
+    - go build -gcflags="all=-N -l" -o bin/users ./cmd/main.go
+  artifacts:
+    paths: [bin/users]
+    expire_in: 1 week
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+test:
+  stage: test
+  image: golang:${GO_VERSION}-alpine
+  needs: []
+  before_script:
+    - apk add --no-cache git
+  script:
+    - go mod download
+    # Интеграционные тесты используют фиксированный URL и DROP TABLE.
+    # До адаптации к изолированному окружению только компилируем тесты.
+    - go test ./... -run '^$' -count=1 -timeout 3m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+"deploy:dev":
+  stage: deploy
+  image: docker:24
+  resource_group: dev
+  interruptible: false
+  needs:
+    - job: build
+      artifacts: false
+    - job: test
+      artifacts: false
+  before_script:
+    - docker version
+    - docker compose version
+    - |
+      if [ -n "${DEV_ENV_FILE:-}" ]; then
+        cp "$DEV_ENV_FILE" .env
+      elif [ -f .env.dev ]; then
+        cp .env.dev .env
+      elif [ ! -f .env ]; then
+        echo "ERROR: configure DEV_ENV_FILE or add .env.dev" >&2
+        exit 1
+      fi
+    - |
+      # .env — внешние порты; .env.runtime — внутренние порты и DNS.
+      sed -E '/^(DB_HOST|DB_PORT|REDIS_HOST|REDIS_PORT|REDIS_USER|FRONTEND_URL|AUTH_APP_URL|MESSAGE_APP_URL|SERVER_URL|ENVIRONMENT)=/d' .env > .env.runtime
+      printf '\n' >> .env.runtime
+      cat >> .env.runtime <<ENV
+      DB_HOST=postgres
+      DB_PORT=5432
+      REDIS_HOST=redis
+      REDIS_PORT=6379
+      REDIS_USER=default
+      FRONTEND_URL=$DEV_FRONTEND_URL
+      AUTH_APP_URL=http://api-auth:8080
+      MESSAGE_APP_URL=http://api-messages:8080
+      SERVER_URL=http://192.168.0.102:8081
+      ENVIRONMENT=DEV
+      ENV
+      chmod 600 .env .env.runtime
+    - |
+      test -f build/dev/docker-compose.ci.yml
+      docker network inspect chickchirick-shared-network >/dev/null 2>&1 ||
+        docker network create chickchirick-shared-network ||
+        docker network inspect chickchirick-shared-network >/dev/null
+  script:
+    - |
+      # Исходники и bind mounts сохраняются на Docker-хосте.
+      set -o pipefail
+      RELEASE="$DEPLOY_ROOT/releases/$CI_JOB_ID"
+      tar --exclude=.git --exclude=.idea --exclude=bin -cf - . |
+        docker run --rm -i -v "$DEPLOY_ROOT:/deploy" alpine:3.22 sh -ec 'umask 077; mkdir -p "/deploy/releases/$1"; tar -xf - -C "/deploy/releases/$1"' sh "$CI_JOB_ID"
+      compose() {
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$DEPLOY_ROOT:$DEPLOY_ROOT" -w "$RELEASE" -e COMPOSE_PROJECT_NAME docker:24 docker compose -f docker-compose.yml -f build/dev/docker-compose.yml -f build/dev/docker-compose.ci.yml "$@"
+      }
+      compose config -q
+      docker run --rm -v "$DEPLOY_ROOT:/deploy" alpine:3.22 sh -ec 'ln -sfn "releases/$1" /deploy/current' sh "$CI_JOB_ID"
+      compose up -d --build --force-recreate --remove-orphans
+      compose ps
+    - |
+      docker run --rm --network chickchirick-shared-network alpine:3.22 sh -ec 'for i in $(seq 1 30); do
+        if wget -q -T 3 -O /dev/null http://api-users:8080/properties; then exit 0; fi
+        sleep 2
+      done; echo "Users API is not ready" >&2; exit 1'
+    - echo "Users API http://192.168.0.102:8081 ; nginx http://192.168.0.102:81"
+  environment:
+    name: dev
+    url: http://192.168.0.102:8081
+    on_stop: "stop:dev"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == "dev"
+
+"stop:dev":
+  stage: deploy
+  image: docker:24
+  resource_group: dev
+  interruptible: false
+  needs: []
+  variables:
+    GIT_STRATEGY: none
+  script:
+    - |
+      docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$DEPLOY_ROOT:$DEPLOY_ROOT" -e COMPOSE_PROJECT_NAME -e DEPLOY_ROOT docker:24 sh -ec '
+        cd "$DEPLOY_ROOT/current"
+        docker compose -f docker-compose.yml -f build/dev/docker-compose.yml -f build/dev/docker-compose.ci.yml down --remove-orphans
+      '
+  environment:
+    name: dev
+    action: stop
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+    - if: $CI_COMMIT_BRANCH == "dev"
+      when: manual
+  allow_failure: true

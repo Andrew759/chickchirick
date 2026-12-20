@@ -1,6 +1,6 @@
 module chickChirick
 
-go 1.25.7
+go 1.27.5
 
 require (
 	github.com/brianvoe/gofakeit/v6 v6.28.0

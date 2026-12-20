@@ -1,0 +1,17 @@
+# Дополнение к docker-compose.yml и build/dev/docker-compose.yml для CI.
+services:
+  redis:
+    networks:
+      - backend
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_USER_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  api-users:
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./.env.runtime:/app/.env:ro
