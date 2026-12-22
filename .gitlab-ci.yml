@@ -9,7 +9,6 @@ variables:
   CGO_ENABLED: "0"
   COMPOSE_PROJECT_NAME: chickchirick
   DEPLOY_ROOT: /srv/chickchirick/chickchirick
-  DEV_FRONTEND_URL: "http://192.168.0.102:5173"
 
 default:
   tags: [docker, chickchirick, prod]
@@ -71,20 +70,16 @@ build:
         exit 1
       fi
     - |
-      # .env — внешние порты; .env.runtime — внутренние порты и DNS.
-      sed -E '/^(DB_HOST|DB_PORT|REDIS_HOST|REDIS_PORT|REDIS_USER|FRONTEND_URL|AUTH_APP_URL|MESSAGE_APP_URL|SERVER_URL|ENVIRONMENT)=/d' .env > .env.runtime
+      DB_RUNTIME_PORT=$(awk -F= '$1 == "DB_INTERNAL_PORT" { sub(/\r$/, "", $2); print $2 }' .env)
+      REDIS_RUNTIME_PORT=$(awk -F= '$1 == "REDIS_INTERNAL_PORT" { sub(/\r$/, "", $2); print $2 }' .env)
+      case "$DB_RUNTIME_PORT" in ''|*[!0-9]*) echo "Invalid DB_INTERNAL_PORT" >&2; exit 1;; esac
+      case "$REDIS_RUNTIME_PORT" in ''|*[!0-9]*) echo "Invalid REDIS_INTERNAL_PORT" >&2; exit 1;; esac
+      sed -E '/^(DB_PORT|REDIS_PORT|REDIS_USER)=/d' .env > .env.runtime
       printf '\n' >> .env.runtime
       cat >> .env.runtime <<ENV
-      DB_HOST=postgres
-      DB_PORT=5432
-      REDIS_HOST=redis
-      REDIS_PORT=6379
+      DB_PORT=$DB_RUNTIME_PORT
+      REDIS_PORT=$REDIS_RUNTIME_PORT
       REDIS_USER=default
-      FRONTEND_URL=$DEV_FRONTEND_URL
-      AUTH_APP_URL=http://api-auth:8080
-      MESSAGE_APP_URL=http://api-messages:8080
-      SERVER_URL=http://192.168.0.102:8081
-      ENVIRONMENT=DEV
       ENV
       chmod 600 .env .env.runtime
 #    - |
